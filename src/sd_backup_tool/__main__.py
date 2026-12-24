@@ -1,72 +1,65 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-SD Card Media Backup Tool
-Main program entry point
-"""
+"""Program entry point."""
 
-import sys
+import logging
 import os
-from PyQt5.QtWidgets import QApplication
-from PyQt5.QtCore import Qt, QTranslator, QLocale
-from PyQt5.QtGui import QFont
-from .ui.main_window_enhanced import MainWindow
-from .locales import LanguageManager
+import sys
+from logging.handlers import RotatingFileHandler
 
-# Add this for better exception handling in bundled app
-def excepthook_handler(exc_type, exc_value, exc_tb):
-    import traceback
-    import time
-    import sys
-    # Format the traceback
-    tb_lines = traceback.format_exception(exc_type, exc_value, exc_tb)
-    tb_text = "".join(tb_lines)
-    log_filename = "error_log.txt"
-    # Log to a file
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication
+
+from . import __version__
+from .core import winutil
+from .locales import TEXTS
+from .ui import theme
+from .ui.main_window import MainWindow
+
+MUTEX_NAME = 'SDBackupTool_Running'  # Also in installer.iss (AppMutex)
+LOG_DIR = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
+                       'SDBackupTool', 'logs')
+
+
+def setup_logging():
+    handlers = []
     try:
-        with open(log_filename, "a", encoding="utf-8") as f:
-            f.write(f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(tb_text)
-            f.write("-" * 80 + "\n")
-        print(f"Unhandled exception logged to {log_filename}", file=sys.stderr)
-    except Exception as log_exc:
-        print(f"Error writing to log file {log_filename}: {log_exc}", file=sys.stderr)
-    
-    # Also print to stderr (especially useful if file logging fails or for console apps)
-    print("Unhandled exception caught by custom excepthook:", file=sys.stderr)
-    sys.__excepthook__(exc_type, exc_value, exc_tb) # Call the original excepthook too
+        os.makedirs(LOG_DIR, exist_ok=True)
+        handlers.append(RotatingFileHandler(
+            os.path.join(LOG_DIR, 'backup.log'), maxBytes=1_000_000, backupCount=2,
+            encoding='utf-8'))
+    except OSError:
+        pass  # Backups matter more than logs
+    if sys.stderr:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    sys.excepthook = lambda *exc: logging.critical('Unhandled error', exc_info=exc)
+
 
 def main():
-    """Main entry point"""
+    requested = sys.argv[1] if len(sys.argv) > 1 else os.environ.get('SD_BACKUP_LANG')
+    language = requested if requested in TEXTS else None
+
+    mutex = winutil.acquire_single_instance(MUTEX_NAME)
+    if mutex is None:
+        winutil.activate_window([texts['window_title'] for texts in TEXTS.values()])
+        return 0
+
+    setup_logging()
+    logging.info('Starting version %s', __version__)
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
-    
-    # Get language from command line argument or environment variable
-    language = 'zh_TW'  # Default to Traditional Chinese
-    if len(sys.argv) > 1:
-        language = sys.argv[1]
-    elif 'SD_BACKUP_LANG' in os.environ:
-        language = os.environ['SD_BACKUP_LANG']
-    
-    # Set application attributes
-    app.setApplicationName("Photo Video Backup Tool") # Photo Video Backup Tool
-    app.setApplicationVersion("1.0.0")
-    app.setOrganizationName("SD Backup Tool") # SD Backup Tool
-    
-    # Set font - Large font suitable for elderly users
-    font = QFont("Microsoft JhengHei", 12)  # Microsoft JhengHei (Traditional Chinese font)
-    app.setFont(font)
-    
-    # Set High DPI support
-    app.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    app.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    
-    # Create main window with specified language
-    window = MainWindow()
-    window.lang.set_language(language)
-    window.show()
-    
-    sys.excepthook = excepthook_handler # Set the custom excepthook
+    app.setApplicationVersion(__version__)
+    theme.apply(app)
+
+    window = MainWindow(language)
+    window.showMaximized()
+    window.start()
     return app.exec_()
 
-if __name__ == "__main__":
+
+if __name__ == '__main__':
     sys.exit(main())
