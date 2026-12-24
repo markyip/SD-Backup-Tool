@@ -1,5 +1,41 @@
 # Release Notes
 
+## v1.5.0 - Action Cameras, Verified Copies & New Interface (2026-12-24)
+
+### 🎉 New
+
+- **DJI Osmo and action cameras over USB** - DJI (Osmo Pocket, Osmo Action), GoPro and Insta360 cameras are recognised in both MTP and USB storage mode, including `.osv`, `.insv`, `.360`, `.insp` and `.gpr` files.
+- **Osmo internal storage and SD card together** - Models with both show up in Windows as two drives; both are now backed up as one source, and neither is offered as a destination.
+- **Guidance on the device** - If a camera or phone is locked or only charging, the program says what to press on it and continues by itself. For an Osmo that is "File Transfer" or "Accept", depending on the model.
+- **New interface** - Copy from → Back up to → Start. Shows speed and time left, can be cancelled, and reports the result in the window instead of in pop-ups.
+- **Chinese / English switch** in the window and in the installer.
+- **New installer** - No administrator password, one question, upgrades in place. The uninstaller removes the program, settings and logs, and never photos or backups. Neither runs while the program is open.
+
+### 🐛 Fixed
+
+- MTP devices were detected at start-up and then lost, because background checks ran without initialising COM.
+- MTP copies counted as finished as soon as the file appeared, so an interrupted video could be left incomplete. Copies are now size-checked and only then given their final name.
+- A different file with the same name and date was skipped as a duplicate. It is now kept as "name (2)". An incomplete copy left by an older version is also no longer mistaken for a finished backup.
+- Sony cameras: HEIF photos (`.HIF`) are backed up, video thumbnails are left out, and the time taken is kept over MTP.
+- HEIC, CR3, MTS, 3GP and several other listed formats were silently ignored.
+- The totals after a backup were wrong, and failed files were counted as duplicates.
+- Connecting another device during a backup interrupted the display of the running one.
+- External hard disks could be taken for memory cards.
+- The free space check counted files that were already backed up.
+
+### 🛠️ Technical
+
+- MTP uses the Windows Portable Devices API directly; `pywin32`, `Pillow` and `pymtp` are no longer needed.
+- The portable program shrank from 67 MB to 22 MB.
+- Automated tests in `tests/`. Requires 64-bit Windows 10 or later.
+
+### ⚠️ Known limits
+
+- Tested on a real Sony A7 V over MTP. DJI Osmo, GoPro and Insta360 support follows the makers' documentation and simulated devices, and has not yet been tried on the real cameras.
+- If an older version left an incomplete copy, the next backup adds the complete file beside it as "name (2)".
+
+---
+
 ## v1.4.0 - Multi-Source support & MTP Optimization (2026-01-29)
 
 ### 🎉 New Features & Major Improvements

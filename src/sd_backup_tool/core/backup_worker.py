@@ -1,621 +1,265 @@
 # -*- coding: utf-8 -*-
 """
-Backup worker module
-Handles file copying and backup logic from filesystem and MTP devices.
+Copies media files to the destination.
+
+Files are written to "<name>.part", checked, and only then renamed, so a file with
+its final name is always complete.
 """
 
+import errno
+import logging
 import os
-import sys
-import time
 import shutil
-import hashlib
-import win32com.client
-import win32file
-from datetime import datetime
-from PyQt5.QtCore import QThread, pyqtSignal
-from threading import Lock
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 
-# Remove wpd import and related code
-print("Using Windows COM for MTP operations.")
+from PyQt5.QtCore import QThread, pyqtSignal
+
+from . import media, winutil, wpd
+
+log = logging.getLogger(__name__)
+
+CHUNK_SIZE = 1024 * 1024
+SAMPLE_SIZE = 64 * 1024
+SPACE_RESERVE = 200 * 1024 * 1024  # Never fill a disk to the last byte
+PART_SUFFIX = '.part'
+_ERROR_DISK_FULL = 112
+
+
+@dataclass
+class BackupProgress:
+    file_name: str
+    files_done: int
+    files_total: int
+    bytes_done: int
+    bytes_total: int
+    speed: float          # Bytes per second; 0 while unknown
+
+
+@dataclass
+class BackupResult:
+    copied: int = 0
+    skipped: int = 0      # Already backed up
+    failed: list = field(default_factory=list)  # Names of files not copied
+    total: int = 0
+    folder: str = ''
+    cancelled: bool = False
+    error: str = ''       # Translation key if the backup could not finish
+    error_args: tuple = ()
+
+
+class BackupAborted(Exception):
+    """The whole backup must stop. args[0] is a translation key."""
+
+
+class Cancelled(Exception):
+    pass
+
+
+def _read_sample(path, size):
+    with open(path, 'rb') as f:
+        head = f.read(SAMPLE_SIZE)
+        f.seek(max(0, size - SAMPLE_SIZE))
+        return head, f.read(SAMPLE_SIZE)
+
+
+def is_same_file(file, existing):
+    """Whether `existing` already holds this file's contents.
+
+    Compares the size plus, where the source is directly readable, the first and
+    last 64 KB. MTP would need a full download, so there the size decides.
+    """
+    size = os.path.getsize(existing)
+    if file.object_id:
+        return size == file.size if file.size else size > 0
+    return size == file.size and _read_sample(file.path, size) == _read_sample(existing, size)
+
+
+def choose_target(file, base, taken=()):
+    """Return the path to copy to, or None if the file is already backed up.
+
+    A different file with the same name gets " (2)", " (3)"... `taken` holds
+    lower-case paths already promised to other files in this run.
+    """
+    first = media.destination_path(file, base)
+    stem, extension = os.path.splitext(first)
+    target, number = first, 1
+    while True:
+        if target.lower() not in taken:
+            if not os.path.exists(target):
+                return target
+            if is_same_file(file, target):
+                return None
+        number += 1
+        target = f'{stem} ({number}){extension}'
+
 
 class BackupWorker(QThread):
-    progress_updated = pyqtSignal(int, int, int, int)
-    file_copying = pyqtSignal(str)
-    file_skipping = pyqtSignal(str)
-    backup_completed = pyqtSignal(int, int, str)
-    backup_error = pyqtSignal(str)
-    drive_disconnected = pyqtSignal(str, int, int)
-    
-    def __init__(self, files_list, destination_base):
-        super().__init__()
-        self.files_list = files_list
-        self.destination_base = destination_base
-        self.should_stop = False
-        self.setup_logging()
-        
-    def setup_logging(self):
-        """Setup logging for the worker"""
-        import logging
-        self.logger = logging.getLogger('BackupWorker')
-        self.logger.setLevel(logging.INFO)
-        
-        # Create console handler
-        ch = logging.StreamHandler()
-        ch.setLevel(logging.INFO)
-        
-        # Create formatter
-        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        ch.setFormatter(formatter)
-        
-        # Add handler to logger
-        self.logger.addHandler(ch)
-        
-    def run(self):
-        """Main backup process"""
-        try:
-            total_files = len(self.files_list)
-            files_processed = 0
-            files_copied = 0
-            files_skipped = 0
-            
-            # Create destination folders
-            self._create_destination_folders(self.files_list)
-            
-            for file_info in self.files_list:
-                if self.should_stop:
-                    break
-                    
-                files_processed += 1
-                self.progress_updated.emit(files_processed, total_files, files_copied, files_skipped)
-                
-                try:
-                    destination_path = file_info.get('destination')
-                    if not destination_path:
-                        print(f"No destination path for file: {file_info.get('name', 'unknown')}")
-                        files_skipped += 1
-                        continue
-                    
-                    # Ensure destination directory exists
-                    dest_dir = os.path.dirname(destination_path)
-                    if not os.path.exists(dest_dir):
-                        os.makedirs(dest_dir, exist_ok=True)
-                        print(f"Created directory: {dest_dir}")
-                    
-                    # Check if file already exists
-                    if os.path.exists(destination_path):
-                        print(f"Skipping existing file: {file_info['name']}")
-                        self.file_skipping.emit(file_info['name'])
-                        files_skipped += 1
-                        continue
-                    
-                    # Copy the file
-                    print(f"Copying file: {file_info['name']}")
-                    self.file_copying.emit(file_info['name'])
-                    
-                    if self.copy_file_item(file_info):
-                        files_copied += 1
-                        print(f"Successfully copied: {file_info['name']} to {destination_path}")
-                    else:
-                        files_skipped += 1
-                        print(f"Failed to copy: {file_info['name']}")
-                        
-                except Exception as e:
-                    print(f"Error processing file {file_info.get('name', 'unknown')}: {e}")
-                    import traceback
-                    print(f"Traceback: {traceback.format_exc()}")
-                    files_skipped += 1
-                    
-            # Emit final results
-            if not self.should_stop:
-                self.backup_completed.emit(files_processed, files_copied, self.destination_base)
-                
-        except Exception as e:
-            print(f"Error in backup process: {e}")
-            self.backup_error.emit(str(e))
-            
-    def copy_file_item(self, file_info):
-        """Copy a file item, handling both regular files and MTP files"""
-        try:
-            print(f"[copy_file_item] Starting copy for: {file_info['name']}")
-            
-            # For MTP files, use the COM interface
-            if file_info.get('is_mtp', False):
-                print(f"[copy_file_item] Using MTP copy for: {file_info['name']}")
-                return self.copy_com_mtp_file(file_info, file_info['destination'])
-            
-            # For regular files, use direct file system copy
-            print(f"[copy_file_item] Using direct file copy for: {file_info['name']}")
-            try:
-                # Ensure destination directory exists
-                dest_dir = os.path.dirname(file_info['destination'])
-                os.makedirs(dest_dir, exist_ok=True)
-                
-                # Copy the file using optimized direct copy with large buffer
-                # shutil.copy2 is good but we can ensure optimal buffer size manually if needed.
-                # standard copy2 + copyfileobj uses default buffer (usually 16KB-64KB).
-                # We'll stick to shutil.copy2 for metadata preservation but ensure we use it efficiently.
-                # If performance is critical, we could use a custom copy loop, but shutil.copy2 is generally robust.
-                # However, for this task, let's explicitly use a larger buffer copy implementation
-                # while preserving metadata.
-                
-                with open(file_info['source'], 'rb') as fsrc:
-                    with open(file_info['destination'], 'wb') as fdst:
-                        # 1MB buffer size
-                        shutil.copyfileobj(fsrc, fdst, length=1024*1024)
-                
-                # Copy metadata
-                shutil.copystat(file_info['source'], file_info['destination'])
-                
-                # Verify the copy
-                if os.path.exists(file_info['destination']):
-                    if os.path.getsize(file_info['destination']) == os.path.getsize(file_info['source']):
-                        print(f"[copy_file_item] Successfully copied: {file_info['name']}")
-                        return True
-                    else:
-                        print(f"[copy_file_item] File size mismatch for: {file_info['name']}")
-                        return False
-                else:
-                    print(f"[copy_file_item] Destination file not found: {file_info['destination']}")
-                    return False
-                    
-            except Exception as e:
-                print(f"[copy_file_item] Error copying file: {e}")
-                import traceback
-                print(f"[copy_file_item] Traceback: {traceback.format_exc()}")
-                return False
-                
-        except Exception as e:
-            print(f"[copy_file_item] Error in copy_file_item: {e}")
-            import traceback
-            print(f"[copy_file_item] Traceback: {traceback.format_exc()}")
-            return False
-            
-    def copy_com_mtp_file(self, file_info, destination_file_path):
-        """Copy a file from an MTP device using COM interface"""
-        try:
-            print(f"[copy_com_mtp_file] Attempting to copy: {file_info['name']} to {destination_file_path}")
-            
-            # Get the COM item from the file info
-            com_item = file_info.get('com_item')
-            if not com_item:
-                print(f"[copy_com_mtp_file] No COM item found in file_info for: {file_info['name']}")
-                return False
-            
-            print(f"[copy_com_mtp_file] Using stored COM item for: {file_info['name']}")
-            
-            # Try the most reliable copy method first (based on previous success)
-            methods = [
-                self._copy_com_direct_to_destination,  # This one worked, try first
-                self._copy_com_simple,
-                self._copy_com_via_drag_drop
-            ]
-            
-            for i, method in enumerate(methods):
-                try:
-                    print(f"[copy_com_mtp_file] Trying copy method {i+1}/3: {method.__name__}")
-                    result = method(com_item, destination_file_path, file_info)
-                    print(f"[copy_com_mtp_file] Result of {method.__name__}: {result}")
-                    if result:
-                        print(f"[copy_com_mtp_file] Successfully copied using {method.__name__}")
-                        return True
-                    else:
-                        print(f"[copy_com_mtp_file] Method {method.__name__} returned False, trying next method")
-                except Exception as e:
-                    print(f"[copy_com_mtp_file] Method {method.__name__} failed with exception: {e}")
-                    continue
-            
-            print("[copy_com_mtp_file] All copy methods failed")
-            return False
-            
-        except Exception as e:
-            print(f"[copy_com_mtp_file] Error in copy_com_mtp_file: {e}")
-            import traceback
-            print(f"[copy_com_mtp_file] Traceback: {traceback.format_exc()}")
-            return False
-            
-    def _copy_com_simple(self, com_item, destination_file_path, file_info):
-        """Copy a file using direct data transfer from COM object"""
-        try:
-            print(f"[_copy_com_simple] Starting direct copy for {file_info['name']}")
-            
-            # Ensure destination directory exists
-            dest_dir = os.path.dirname(destination_file_path)
-            if not os.path.exists(dest_dir):
-                os.makedirs(dest_dir)
-                print(f"[_copy_com_simple] Created destination directory: {dest_dir}")
-            
-            # Get the file data using COM
-            try:
-                print(f"[_copy_com_simple] Getting file data from COM object")
-                # Try to get the file data using different COM properties
-                file_data = None
-                
-                # Method 1: Try to get data using GetDetailsOf
-                try:
-                    shell = win32com.client.Dispatch("Shell.Application")
-                    folder = shell.NameSpace(os.path.dirname(com_item.Path))
-                    if folder:
-                        for i in range(512):  # Try different property indices
-                            try:
-                                prop = folder.GetDetailsOf(com_item, i)
-                                if prop and len(prop) > 0:
-                                    print(f"[_copy_com_simple] Found property at index {i}: {prop[:100]}")
-                            except:
-                                continue
-                except Exception as e:
-                    print(f"[_copy_com_simple] Error getting details: {e}")
-                
-                # Method 2: Try to get data using Stream
-                try:
-                    if hasattr(com_item, 'GetStream'):
-                        stream = com_item.GetStream()
-                        if stream:
-                            file_data = stream.Read()
-                            print(f"[_copy_com_simple] Got file data using GetStream, size: {len(file_data) if file_data else 0}")
-                except Exception as e:
-                    print(f"[_copy_com_simple] Error getting stream: {e}")
-                
-                # Method 3: Try to get data using CopyTo
-                if not file_data:
-                    try:
-                        temp_path = os.path.join(os.environ['TEMP'], f"temp_{file_info['name']}")
-                        com_item.CopyTo(temp_path)
-                        if os.path.exists(temp_path):
-                            with open(temp_path, 'rb') as f:
-                                file_data = f.read()
-                            os.remove(temp_path)
-                            print(f"[_copy_com_simple] Got file data using CopyTo, size: {len(file_data) if file_data else 0}")
-                    except Exception as e:
-                        print(f"[_copy_com_simple] Error using CopyTo: {e}")
-                
-                # Write the data to the destination file
-                if file_data:
-                    print(f"[_copy_com_simple] Writing data to {destination_file_path}")
-                    with open(destination_file_path, 'wb') as f:
-                        f.write(file_data)
-                    
-                    # Verify the file was written
-                    if os.path.exists(destination_file_path):
-                        print(f"[_copy_com_simple] File successfully written to {destination_file_path}")
-                        return True
-                    else:
-                        print(f"[_copy_com_simple] File was not written successfully")
-                        return False
-                else:
-                    print(f"[_copy_com_simple] Could not get file data using any method")
-                    return False
-                
-            except Exception as e:
-                print(f"[_copy_com_simple] Error during file transfer: {e}")
-                import traceback
-                print(f"[_copy_com_simple] Traceback: {traceback.format_exc()}")
-                return False
-            
-        except Exception as e:
-            print(f"[_copy_com_simple] Error in _copy_com_simple: {e}")
-            import traceback
-            print(f"[_copy_com_simple] Traceback: {traceback.format_exc()}")
-            return False
-            
-    def _copy_com_direct_to_destination(self, com_item, destination_file_path, file_info):
-        """Copy COM item directly to destination"""
-        try:
-            print(f"[_copy_com_direct_to_destination] Starting direct copy to {destination_file_path}")
-            
-            # Ensure destination directory exists
-            dest_dir = os.path.dirname(destination_file_path)
-            if not os.path.exists(dest_dir):
-                os.makedirs(dest_dir)
-                print(f"[_copy_com_direct_to_destination] Created destination directory: {dest_dir}")
-            
-            # Get the destination folder as a shell folder
-            shell = win32com.client.Dispatch("Shell.Application")
-            dest_folder = shell.NameSpace(dest_dir)
-            
-            if not dest_folder:
-                print(f"[_copy_com_direct_to_destination] Failed to get shell namespace for destination: {dest_dir}")
-                return False
-            
-            # Copy the file using CopyHere with maximum silence flags
-            print(f"[_copy_com_direct_to_destination] Copying to {dest_dir}")
-            # Use all possible silence flags to suppress Windows dialogs completely
-            # FOF_SILENT (4), FOF_NOCONFIRMATION (16), FOF_NOCONFIRMMKDIR (512), FOF_NOERRORUI (1024), FOF_NOCOPYSECURITYATTRIBS (2048)
-            # Adding FOF_MULTIDESTFILES (1) and FOF_FILESONLY (128) for better compatibility
-            silent_flags = 4 | 16 | 512 | 1024 | 2048 | 128
-            print(f"[_copy_com_direct_to_destination] Using flags: {silent_flags}")
-            dest_folder.CopyHere(com_item, silent_flags)
-            
-            # Wait for the file to appear with shorter timeout for better performance
-            timeout = 10  # seconds (reduced from 30)
-            start_time = time.time()
-            while time.time() - start_time < timeout:
-                if os.path.exists(destination_file_path):
-                    print(f"[_copy_com_direct_to_destination] File appeared at {destination_file_path}")
-                    return True
-                time.sleep(0.2)  # Check more frequently
-            
-            # Check one more time - sometimes files appear after timeout
-            if os.path.exists(destination_file_path):
-                print(f"[_copy_com_direct_to_destination] File appeared after timeout: {destination_file_path}")
-                return True
-            
-            print(f"[_copy_com_direct_to_destination] Timeout waiting for file to appear: {destination_file_path}")
-            return False
-            
-        except Exception as e:
-            print(f"[_copy_com_direct_to_destination] Error in _copy_com_direct_to_destination: {e}")
-            import traceback
-            print(f"[_copy_com_direct_to_destination] Traceback: {traceback.format_exc()}")
-            return False
-            
-    def _copy_com_via_drag_drop(self, com_item, destination_file_path, file_info):
-        """Copy COM item using drag and drop simulation"""
-        try:
-            print(f"[_copy_com_via_drag_drop] Starting drag and drop copy to {destination_file_path}")
-            
-            # Ensure destination directory exists
-            dest_dir = os.path.dirname(destination_file_path)
-            if not os.path.exists(dest_dir):
-                os.makedirs(dest_dir)
-                print(f"[_copy_com_via_drag_drop] Created destination directory: {dest_dir}")
-            
-            # Get the destination folder as a shell folder
-            shell = win32com.client.Dispatch("Shell.Application")
-            dest_folder = shell.NameSpace(dest_dir)
-            
-            if not dest_folder:
-                print(f"[_copy_com_via_drag_drop] Failed to get shell namespace for destination: {dest_dir}")
-                return False
-            
-            # Create a temporary folder for the source
-            temp_dir = os.path.join(os.environ['TEMP'], 'mtp_backup_temp')
-            if not os.path.exists(temp_dir):
-                os.makedirs(temp_dir)
-            
-            # Get the source folder
-            source_folder = shell.NameSpace(os.path.dirname(com_item.Path))
-            if not source_folder:
-                print(f"[_copy_com_via_drag_drop] Failed to get shell namespace for source")
-                return False
-            
-            # Copy using drag and drop
-            print(f"[_copy_com_via_drag_drop] Starting drag and drop operation")
-            source_folder.CopyHere(com_item, 4 | 16 | 512 | 1024 | 8192)  # All UI suppression flags
-            
-            # Wait for the file to appear
-            timeout = 30  # seconds
-            start_time = time.time()
-            while time.time() - start_time < timeout:
-                if os.path.exists(destination_file_path):
-                    print(f"[_copy_com_via_drag_drop] File appeared at {destination_file_path}")
-                    return True
-                time.sleep(0.5)
-            
-            print(f"[_copy_com_via_drag_drop] Timeout waiting for file to appear: {destination_file_path}")
-            return False
-            
-        except Exception as e:
-            print(f"[_copy_com_via_drag_drop] Error in _copy_com_via_drag_drop: {e}")
-            import traceback
-            print(f"[_copy_com_via_drag_drop] Traceback: {traceback.format_exc()}")
-            return False
-            
-    def get_main_destination_folder(self, files_processed_list):
-        """Get the main destination folder for the backup"""
-        if not files_processed_list:
-            return self.destination_base
-            
-        # Get the most common date from the processed files
-        dates = [f.get('creation_date') for f in files_processed_list if f.get('creation_date')]
-        if not dates:
-            return self.destination_base
-            
-        most_common_date = max(set(dates), key=dates.count)
-        return os.path.join(self.destination_base, most_common_date.strftime('%Y-%m-%d'))
-        
-    def check_drive_connectivity(self, path_to_check, is_destination=False):
-        """Check if a drive is still connected"""
-        try:
-            if is_destination:
-                # For destination, just check if the path exists
-                return os.path.exists(path_to_check)
-            else:
-                # For source, try to access the COM object
-                return True  # We'll handle MTP disconnection in the copy process
-        except Exception as e:
-            print(f"Error checking drive connectivity: {e}")
-            return False
-            
+    preparing = pyqtSignal()
+    progress = pyqtSignal(object)   # BackupProgress
+    completed = pyqtSignal(object)  # BackupResult, always emitted exactly once
+
+    def __init__(self, source, files, destination, parent=None):
+        super().__init__(parent)
+        self.source = source
+        self.files = files
+        self.destination = destination
+        self._stopping = False
+        self._device = None
+        self._total_bytes = 0
+        self._done_bytes = 0
+        self._started = 0.0
+        self._last_progress = 0.0
+
     def stop(self):
-        """Stop the backup process"""
-        self.should_stop = True
-        
-    def is_potential_sd_card(self, drive_path, return_details=False):
-        """Check if a drive is likely to be an SD card"""
+        self._stopping = True
+
+    def run(self):
+        result = BackupResult(total=len(self.files), folder=self.destination)
+        winutil.suppress_missing_disk_dialogs()
+        winutil.keep_awake(True)
         try:
-            # Get drive information
-            drive_info = win32file.GetVolumeInformation(drive_path)
-            
-            # Check if it's removable
-            is_removable = win32file.GetDriveType(drive_path) == win32file.DRIVE_REMOVABLE
-            
-            # Check size (SD cards are typically 2GB to 2TB)
-            total_bytes = win32file.GetDiskFreeSpace(drive_path)
-            total_gb = (total_bytes[0] * total_bytes[1] * total_bytes[2]) / (1024**3)
-            
-            if return_details:
-                return {
-                    'is_removable': is_removable,
-                    'total_gb': total_gb,
-                    'is_potential_sd': is_removable and 2 <= total_gb <= 2048
-                }
-            
-            return is_removable and 2 <= total_gb <= 2048
-            
-        except Exception as e:
-            print(f"Error checking SD card: {e}")
-            return False
-            
-    def copy_with_recovery(self, source, destination):
-        """Copy a file with recovery options"""
-        try:
-            # Ensure destination directory exists
-            dest_dir = os.path.dirname(destination)
-            if not os.path.exists(dest_dir):
-                os.makedirs(dest_dir)
-            
-            # Copy the file
-            shutil.copy2(source, destination)
-            
-            # Verify the copy
-            if os.path.exists(destination):
-                if os.path.getsize(destination) == os.path.getsize(source):
-                    return True
-            return False
-            
-        except Exception as e:
-            print(f"Error in copy_with_recovery: {e}")
-            return False
-            
-    def _create_destination_folders(self, files_list):
-        """Create destination folders for the backup"""
-        try:
-            # Get unique destination directories from files
-            destination_dirs = set()
-            for file_info in files_list:
-                destination_file = file_info.get('destination')
-                if destination_file:
-                    dest_dir = os.path.dirname(destination_file)
-                    destination_dirs.add(dest_dir)
-            
-            # Create all destination directories
-            for dest_dir in destination_dirs:
-                if not os.path.exists(dest_dir):
-                    os.makedirs(dest_dir, exist_ok=True)
-                    print(f"Created folder: {dest_dir}")
-                    
-        except Exception as e:
-            print(f"Error creating destination folders: {e}")
-            import traceback
-            print(f"Traceback: {traceback.format_exc()}")
-            
-class BackupValidator:
-    @staticmethod
-    def validate_backup(source_files, destination_base):
-        """Validate the backup by comparing source and destination files"""
-        try:
-            results = {
-                'total_files': len(source_files),
-                'validated_files': 0,
-                'missing_files': [],
-                'size_mismatches': [],
-                'hash_mismatches': []
-            }
-            
-            for file_info in source_files:
-                dest_path = os.path.join(destination_base, file_info['name'])
-                
-                if not os.path.exists(dest_path):
-                    results['missing_files'].append(file_info['name'])
-                    continue
-                    
-                if os.path.getsize(dest_path) != file_info.get('size', 0):
-                    results['size_mismatches'].append(file_info['name'])
-                    continue
-                    
-                results['validated_files'] += 1
-                
-            return results
-            
-        except Exception as e:
-            print(f"Error validating backup: {e}")
-            return None
-            
-    @staticmethod
-    def generate_validation_report(validation_result, output_path=None):
-        """Generate a validation report"""
-        try:
-            report = []
-            report.append("Backup Validation Report")
-            report.append("=====================")
-            report.append(f"Total files: {validation_result['total_files']}")
-            report.append(f"Validated files: {validation_result['validated_files']}")
-            report.append(f"Missing files: {len(validation_result['missing_files'])}")
-            report.append(f"Size mismatches: {len(validation_result['size_mismatches'])}")
-            report.append(f"Hash mismatches: {len(validation_result['hash_mismatches'])}")
-            
-            if validation_result['missing_files']:
-                report.append("\nMissing Files:")
-                for file in validation_result['missing_files']:
-                    report.append(f"  - {file}")
-                    
-            if validation_result['size_mismatches']:
-                report.append("\nSize Mismatches:")
-                for file in validation_result['size_mismatches']:
-                    report.append(f"  - {file}")
-                    
-            if validation_result['hash_mismatches']:
-                report.append("\nHash Mismatches:")
-                for file in validation_result['hash_mismatches']:
-                    report.append(f"  - {file}")
-                    
-            report_text = "\n".join(report)
-            
-            if output_path:
-                with open(output_path, 'w') as f:
-                    f.write(report_text)
-                    
-            return report_text
-            
-        except Exception as e:
-            print(f"Error generating validation report: {e}")
-            return None
-            
-class ResourceManager:
-    def __init__(self):
-        """Initialize resource manager"""
-        self.com_objects = []
-        
-    def __enter__(self):
-        """Enter context"""
-        return self
-        
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """Exit context"""
-        self.cleanup()
-        
-    def cleanup(self):
-        """Cleanup COM objects"""
-        for obj in self.com_objects:
+            with wpd.com_apartment() if self.source.is_mtp else nullcontext():
+                try:
+                    self._backup(result)
+                finally:
+                    if self._device:
+                        self._device.close()
+        except Cancelled:
+            result.cancelled = True
+        except BackupAborted as error:
+            result.error, *args = error.args
+            result.error_args = tuple(args)
+        except Exception:
+            log.exception('Backup failed')
+            result.error = 'error_unexpected'
+        finally:
+            winutil.keep_awake(False)
+        log.info('Backup finished: %d copied, %d skipped, %d failed, cancelled=%s, error=%s',
+                 result.copied, result.skipped, len(result.failed), result.cancelled, result.error)
+        self.completed.emit(result)
+
+    def _backup(self, result):
+        self.preparing.emit()
+        jobs = self._plan(result)
+        self._total_bytes = sum(file.size for file, _ in jobs)
+        free = shutil.disk_usage(self.destination).free
+        if self._total_bytes + SPACE_RESERVE > free and jobs:
+            raise BackupAborted('error_insufficient_space',
+                                media.format_size(self._total_bytes + SPACE_RESERVE),
+                                media.format_size(free))
+        if self.source.is_mtp and jobs:
             try:
-                obj.Release()
-            except:
+                self._device = wpd.Device(self.source.id)
+            except OSError:
+                raise BackupAborted('error_source_disconnected')
+
+        self._started = time.monotonic()
+        folders = set()
+        for index, (file, target) in enumerate(jobs):
+            self._report(file, index, len(jobs), force=True)
+            bytes_before = self._done_bytes
+            if self._copy_with_retry(file, target, index, len(jobs)):
+                result.copied += 1
+                folders.add(os.path.dirname(target))
+                result.folder = os.path.commonpath(folders)
+            else:
+                result.failed.append(file.name)
+            self._done_bytes = bytes_before + file.size
+
+    def _plan(self, result):
+        """Decide what to copy where, leaving out files already backed up."""
+        jobs, taken = [], set()
+        for file in self.files:
+            self._check_cancelled()
+            try:
+                target = choose_target(file, self.destination, taken)
+            except OSError:
+                log.exception('Could not compare %s', file.path)
+                self._raise_if_disconnected()
+                result.failed.append(file.name)
+                continue
+            if target is None:
+                result.skipped += 1
+            else:
+                taken.add(target.lower())
+                jobs.append((file, target))
+        return jobs
+
+    def _copy_with_retry(self, file, target, index, count):
+        bytes_before = self._done_bytes
+        for attempt in (1, 2):
+            self._done_bytes = bytes_before
+            try:
+                self._copy(file, target, index, count)
+                return True
+            except OSError as error:
+                log.warning('Attempt %d for %s failed: %s', attempt, file.path, error)
+                if error.errno == errno.ENOSPC or getattr(error, 'winerror', 0) == _ERROR_DISK_FULL:
+                    raise BackupAborted('error_disk_full')
+                self._raise_if_disconnected()
+        return False
+
+    def _copy(self, file, target, index, count):
+        part = target + PART_SUFFIX
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        written = 0
+        try:
+            with open(part, 'wb') as output:
+                for chunk in self._read(file):
+                    self._check_cancelled()
+                    output.write(chunk)
+                    written += len(chunk)
+                    self._done_bytes += len(chunk)
+                    self._report(file, index, count)
+                output.flush()
+                os.fsync(output.fileno())
+            expected = file.size
+            if (expected or not file.object_id) and written != expected:
+                raise OSError(f'expected {expected} bytes, got {written}')
+            if file.object_id:
+                if not written:
+                    raise OSError('the device sent no data')
+                timestamp = file.date.timestamp()
+                os.utime(part, (timestamp, timestamp))
+            else:
+                shutil.copystat(file.path, part)
+            os.replace(part, target)
+        except BaseException:
+            try:
+                os.remove(part)
+            except OSError:
                 pass
-        self.com_objects = []
-        
-class FileOperationManager:
-    def __init__(self):
-        """Initialize file operation manager"""
-        self.locks = {}
-        
-    def get_operation_lock(self, path):
-        """Get a lock for a file operation"""
-        if path not in self.locks:
-            self.locks[path] = Lock()
-        return self.locks[path]
-        
-    def perform_operation(self, path, operation):
-        """Perform a file operation with locking"""
-        with self.get_operation_lock(path):
-            return operation()
-            
-class PathHandler:
-    @staticmethod
-    def normalize_path(path):
-        """Normalize a path for Windows"""
-        # Handle long paths
-        if path.startswith('\\\\?\\'):
-            return path
-        if len(path) > 260:
-            return f'\\\\?\\{os.path.abspath(path)}'
-        return os.path.abspath(path)
+            raise
+
+    def _read(self, file):
+        if file.object_id:
+            yield from self._device.read(file.object_id, CHUNK_SIZE)
+            return
+        buffer = memoryview(bytearray(CHUNK_SIZE))
+        with open(file.path, 'rb', buffering=0) as source:
+            while count := source.readinto(buffer):
+                yield buffer[:count]
+
+    def _check_cancelled(self):
+        if self._stopping:
+            raise Cancelled
+
+    def _raise_if_disconnected(self):
+        if not os.path.isdir(self.destination):
+            raise BackupAborted('error_destination_disconnected')
+        alive = self._device.is_alive() if self._device else (
+            self.source.is_mtp or all(map(os.path.isdir, self.source.roots)))
+        if not alive:
+            raise BackupAborted('error_source_disconnected')
+
+    def _report(self, file, index, count, force=False):
+        now = time.monotonic()
+        if not force and now - self._last_progress < 0.1:
+            return
+        self._last_progress = now
+        elapsed = now - self._started
+        self.progress.emit(BackupProgress(
+            file.name, index, count, self._done_bytes, self._total_bytes,
+            self._done_bytes / elapsed if elapsed > 1 else 0))

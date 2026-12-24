@@ -1,113 +1,77 @@
-; SD Card Backup Tool Installer Script
-; Created using Inno Setup
+; Installer for the Photo Video Backup Tool. Compiled by build.py, which passes
+; AppVersion and SourceDir.
+;
+; Installs for the current user, so no administrator password is needed.
+; Run with /ALLUSERS to install for everybody instead.
 
 [Setup]
-AppName=Photo Video Backup Tool
-AppVersion=1.3.0
-AppPublisher=SD Backup Tool Development Team
-AppPublisherURL=
-AppSupportURL=
-AppUpdatesURL=
+; Same id as earlier versions, so they are upgraded in place.
+AppId=Photo Video Backup Tool
+AppName={cm:AppTitle}
+AppVersion={#AppVersion}
+AppVerName={cm:AppTitle} {#AppVersion}
+AppPublisher=Mark Yip
+AppPublisherURL=https://github.com/markyip/SD-Backup-Tool
+UninstallDisplayName={cm:AppTitle}
+UninstallDisplayIcon={app}\SD_Backup_Tool.exe
+VersionInfoVersion={#AppVersion}
 DefaultDirName={autopf}\Photo Video Backup Tool
-DefaultGroupName=Photo Video Backup Tool
-AllowNoIcons=yes
-LicenseFile=
-OutputDir=installer_output
-OutputBaseFilename=SD_Backup_Tool_Installer_v1.3.0
-SetupIconFile=..\assets\icon.ico
-Compression=lzma
-SolidCompression=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=commandline
+UsedUserAreasWarning=no
+; Created by the program while it runs: never replace or remove it mid-backup.
+AppMutex=SDBackupTool_Running
+MinVersion=10.0
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+; One question (desktop icon), then install.
+DisableWelcomePage=yes
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
 WizardStyle=modern
-LanguageDetectionMethod=locale
-ShowLanguageDialog=auto
+SetupIconFile=..\assets\icon.ico
+OutputBaseFilename=SD_Backup_Tool_Installer_v{#AppVersion}
+Compression=lzma2/max
+SolidCompression=yes
 
 [Languages]
-Name: "chinese_traditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
-Name: "chinese_simplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-Name: "english"; MessagesFile: "compiler:Default.isl"
+; The Windows language is used; English comes first as the fallback.
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "zh_TW"; MessagesFile: "compiler:Default.isl,ChineseTraditional.isl"
 
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; OnlyBelowVersion: 6.1
-
-[Files]
-Source: "..\dist\SD_Backup_Tool.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion; DestName: "Instructions.txt"
-
-[Icons]
-Name: "{group}\Photo Video Backup Tool"; Filename: "{app}\SD_Backup_Tool.exe"
-Name: "{group}\{cm:UninstallProgram,Photo Video Backup Tool}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Photo Video Backup Tool"; Filename: "{app}\SD_Backup_Tool.exe"; Tasks: desktopicon
-Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\Photo Video Backup Tool"; Filename: "{app}\SD_Backup_Tool.exe"; Tasks: quicklaunchicon
-
-[Run]
-Filename: "{app}\SD_Backup_Tool.exe"; Description: "{cm:LaunchProgram,Photo Video Backup Tool}"; Flags: nowait postinstall skipifsilent
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{userappdata}\SDBackupTool"
+[CustomMessages]
+en.AppTitle=Photo Video Backup Tool
 
 [Messages]
-chinese_traditional.WelcomeLabel1=Welcome to the [name] Setup Wizard
-chinese_traditional.WelcomeLabel2=This wizard will guide you through the installation of [name/ver].%n%nIt is recommended that you close all other applications before continuing.
-chinese_traditional.ClickNext=Click [Next] to continue, or [Cancel] to exit Setup.
-chinese_traditional.SelectDirLabel3=Setup will install [name] into the following folder.
-chinese_traditional.SelectDirBrowseLabel=To continue, click Next. If you would like to select a different folder, click Browse.
-chinese_traditional.DiskSpaceGBLabel=At least [gb] GB of free disk space is required.
-chinese_traditional.ToUNCPathname=Setup cannot install to a UNC path name. If you want to install to a network drive, you need to map a network drive letter.
-chinese_traditional.InvalidPath=You must enter a full path with drive letter; for example:%n%nC:\APP%n%nor a UNC path in the form:%n%n\\server\share
-chinese_traditional.InvalidDrive=The drive or UNC share you selected does not exist or is not accessible. Please select another.
-chinese_traditional.DiskSpaceWarning=Setup requires at least %1 KB of free space to install, but the selected drive only has %2 KB available.%n%nDo you want to continue anyway?
-chinese_traditional.DirNameTooLong=The folder name or path is too long.
-chinese_traditional.InvalidDirName=The folder name is not valid.
-chinese_traditional.BadDirName32=Folder names cannot contain any of the following characters:%n%n%1
-chinese_traditional.DirExistsTitle=Folder Exists
-chinese_traditional.DirExists=The folder:%n%n%1%n%nalready exists. Would you like to install to that folder anyway?
-chinese_traditional.DirDoesntExistTitle=Folder Does Not Exist
-chinese_traditional.DirDoesntExist=The folder:%n%n%1%n%ndoes not exist. Would you like the folder to be created?
+en.ConfirmUninstall=Remove %1 from this computer?%n%nYour photos, videos and backups will NOT be deleted.
 
-[Code]
-function GetUninstallString(): String;
-var
-  sUnInstPath: String;
-  sUnInstallString: String;
-begin
-  sUnInstPath := ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#emit SetupSetting("AppId")}_is1');
-  sUnInstallString := '';
-  if not RegQueryStringValue(HKLM, sUnInstPath, 'UninstallString', sUnInstallString) then
-    RegQueryStringValue(HKCU, sUnInstPath, 'UninstallString', sUnInstallString);
-  Result := sUnInstallString;
-end;
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
-function IsUpgrade(): Boolean;
-begin
-  Result := (GetUninstallString() <> '');
-end;
+[InstallDelete]
+; Program files of earlier versions
+Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\assets"
+Type: files; Name: "{app}\Instructions.txt"
+Type: filesandordirs; Name: "{autoprograms}\Photo Video Backup Tool"
+Type: files; Name: "{autodesktop}\Photo Video Backup Tool.lnk"
 
-function UnInstallOldVersion(): Integer;
-var
-  sUnInstallString: String;
-  iResultCode: Integer;
-begin
-  Result := 0;
-  sUnInstallString := GetUninstallString();
-  if sUnInstallString <> '' then begin
-    sUnInstallString := RemoveQuotes(sUnInstallString);
-    if Exec(sUnInstallString, '/SILENT /NORESTART /SUPPRESSMSGBOXES','', SW_HIDE, ewWaitUntilTerminated, iResultCode) then
-      Result := 3
-    else
-      Result := 2;
-  end else
-    Result := 1;
-end;
+[Files]
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if (CurStep=ssInstall) then
-  begin
-    if (IsUpgrade()) then
-    begin
-      UnInstallOldVersion();
-    end;
-  end;
-end;
+[Icons]
+Name: "{autoprograms}\{cm:AppTitle}"; Filename: "{app}\SD_Backup_Tool.exe"
+Name: "{autodesktop}\{cm:AppTitle}"; Filename: "{app}\SD_Backup_Tool.exe"; Tasks: desktopicon
+
+[Registry]
+; Start in the installer's language; removing the program removes its settings.
+Root: HKCU; Subkey: "Software\SDBackupTool"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\SDBackupTool\PhotoVideoBackupTool"; ValueType: string; ValueName: "language"; ValueData: "{language}"; Flags: createvalueifdoesntexist
+
+[Run]
+Filename: "{app}\SD_Backup_Tool.exe"; Description: "{cm:LaunchProgram,{cm:AppTitle}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Log files
+Type: filesandordirs; Name: "{localappdata}\SDBackupTool"
