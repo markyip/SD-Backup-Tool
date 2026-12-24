@@ -21,6 +21,12 @@ This tool was created out of a personal need: helping my parent — a member of 
 
 ---
 
+## 使用教學 | Quick Tutorial
+
+![使用教學 | Tutorial](docs/tutorial.gif)
+
+[觀看影片版 | Watch as a video](docs/tutorial.mp4)
+
 ## 功能特點 | Features
 
 - 簡單直覽的使用者介面 / Simple and intuitive user interface
